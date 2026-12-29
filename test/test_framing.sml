@@ -97,6 +97,56 @@ struct
                  ("one,two,three|35|BadCrc", rec' (good ^ nuls 64))
       val () = Harness.checkString "length field above 2^31"
                  ("one,two,three|35|ShortPayload", rec' (good ^ be32w 0wxFFFFFFFF ^ "xyz"))
+
+      val () = Harness.section "empty entries of older logs (eight NUL bytes)"
+      val old0 = nuls 8
+      val a = goodRecord "a" and b = goodRecord "b"        (* 9 bytes each *)
+      val new0 = W.encode (ofList [""])
+      val () = Harness.checkStringList "before a non-empty record"
+                 (["a", "", "b"], W.replay (a ^ old0 ^ b))
+      val () = Harness.checkStringList "first in the log, and in a run"
+                 (["", "", "", "b"], W.replay (old0 ^ old0 ^ old0 ^ b))
+      val () = Harness.checkStringList "before a new empty record"
+                 (["", ""], W.replay (old0 ^ new0))
+      val () = Harness.checkString "recover reads them too"
+                 ("a,,b|26|Clean", rec' (a ^ old0 ^ b))
+      val () = Harness.check "at the end they are rejected" (corrupt (a ^ old0))
+      val () = Harness.checkString "recover stops before the first at the end"
+                 ("a,,b|26|BadCrc", rec' (a ^ old0 ^ b ^ old0 ^ old0))
+      val () = Harness.checkString "recover stops before one that precedes a torn record"
+                 ("a|9|BadCrc", rec' (a ^ old0 ^ String.substring (b, 0, 7)))
+      val () = Harness.checkString "recover stops before one that precedes a bad CRC"
+                 ("a|9|BadCrc", rec' (a ^ old0 ^ badCrc ^ b))
+      val () = Harness.check "zeros out of step with the records"
+                 (List.all (fn n => corrupt (a ^ nuls n ^ b)) [1, 2, 3, 4, 5, 6, 7, 9, 12, 15])
+
+      val () = Harness.section "zero-filled from any offset"
+      (* what a file system leaves when only the first n bytes reached the disk *)
+      val mixed = W.encode (ofList ["one", "", "", "two", "\000\000\000\000", ""])
+      val ends = [0, 11, 19, 27, 38, 50, 58]
+      val payloads = ["one", "", "", "two", "\000\000\000\000", ""]
+      fun zeroOk pad n =
+        let
+          val s = String.substring (mixed, 0, n) ^ nuls pad
+          val {log, validBytes, stop} = W.recover s
+          (* a record is intact iff all its bytes are, zero fill included *)
+          fun intact e = String.substring (mixed, 0, e) =
+                         String.substring (s, 0, Int.min (e, String.size s))
+          val k = List.length (List.filter intact ends) - 1
+        in
+          W.entries log = List.take (payloads, k)
+          andalso validBytes = List.nth (ends, k)
+          andalso (stop = W.Clean) = (validBytes = String.size s)
+        end
+      fun everyOffset f = List.all f (List.tabulate (String.size mixed + 1, fn n => n))
+      val () = Harness.checkInt "log size" (58, String.size mixed)
+      val () = Harness.check "truncated at every offset" (everyOffset (zeroOk 0))
+      val () = Harness.check "then 1 to 40 NUL bytes"
+                 (List.all (fn p => everyOffset (zeroOk p)) (List.tabulate (40, fn i => i + 1)))
+      val () = Harness.check "zero-filled to the original size"
+                 (everyOffset (fn n => zeroOk (String.size mixed - n) n))
+
+      val () = Harness.section "truncated at any offset"
       fun cutOk n =
         let val {log, validBytes, stop} = W.recover (String.substring (good, 0, n))
             val k = if n >= 35 then 3 else if n >= 22 then 2 else if n >= 11 then 1 else 0

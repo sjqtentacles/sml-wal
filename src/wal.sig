@@ -26,6 +26,13 @@
        crc32 "" = 0 would make any run of NUL bytes, such as a zero-filled file
        tail, decode as empty entries.
 
+   Older versions did store 0 there, so their empty entries are eight NUL bytes.
+   Those are still read as empty entries when an intact record that is not all
+   zeros comes after them. At the end of the input, or right before a damaged
+   record, they cannot be told from zero fill and count as damage. The converse
+   also holds: a zeroed gap in the middle of a file that starts and ends exactly
+   on record boundaries and is a multiple of 8 bytes long reads as empty entries.
+
    Records are concatenated in log order with no header or trailer, so the
    encoding of a given logical log is byte-identical on every run, machine, and
    compiler (MLton and Poly/ML alike). `encode (decode s) = s` for any `s`

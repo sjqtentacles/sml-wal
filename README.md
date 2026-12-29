@@ -16,7 +16,7 @@ exact same bytes on every run, machine, and compiler.
 
 ## Status
 
-- 58 assertions, green on MLton and Poly/ML.
+- 71 assertions, green on MLton and Poly/ML.
 - Basis-library only; no `require` block, no vendored dependencies (Layout A,
   standalone).
 - Pure: no FFI, no IO, no clock, no randomness, no threads.
@@ -110,6 +110,15 @@ with no surrounding header or trailer:
   `0x2144DF1C`. (`crc32 "" = 0` would make eight NUL bytes a valid record, so a
   zero-filled file tail would decode as committed empty entries.)
 
+**Logs from older versions** stored an empty entry as eight NUL bytes. `decode`,
+`replay` and `recover` still accept those when an intact record that is not all
+zeros follows. At the end of a log, or right before a damaged record, they cannot
+be told from a zero-filled tail: `decode` raises `Corrupt`, and `recover` stops
+before them. If an old log may end in empty entries, re-encode it with the old
+version after appending a non-empty entry. For the same reason, a zeroed gap in
+the middle of a file reads as empty entries if it starts and ends exactly on
+record boundaries and its length is a multiple of 8.
+
 The layout depends solely on the logical sequence of live entries, never on how
 that sequence was built (append history, checkpoints). So `encode (decode s) =
 s` for any `s` produced by `encode`, and two logs with equal `entries` `encode`
@@ -167,7 +176,7 @@ make example     # build + run examples/demo.sml
 make clean
 ```
 
-Both compilers run the same strict-TDD suite (58 assertions), pinned to exact
+Both compilers run the same strict-TDD suite (71 assertions), pinned to exact
 byte vectors rather than tolerances:
 
 - **CRC-32 known vectors** — the standard check values (`crc32 "" = 0`,

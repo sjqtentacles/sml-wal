@@ -116,45 +116,58 @@ struct
     String.concat (List.map encodeRecord w)
 
   (* Walk records front-to-back until the input ends or a record is damaged,
-     keeping the intact ones and the offset just past the last of them. *)
+     keeping the intact ones and the offset just past the last of them.
+
+     Logs written before `emptyCrc` existed store an empty entry as eight NUL
+     bytes. Such a record is indistinguishable from zero fill until a record
+     that is not all zeros follows it, so `good`, the last known-good state
+     (offset, reversed entries), does not advance over it; `acc` does. *)
   fun recover s =
     let
       val total = String.size s
-      fun loop (off, acc) =
+      fun loop (off, acc, good as (goodOff, goodAcc)) =
         let
-          fun finish stop = {log = List.rev acc, validBytes = off, stop = stop}
+          (* with NUL records pending, the damage starts at the first of them *)
+          fun finish stop =
+            {log = List.rev goodAcc, validBytes = goodOff,
+             stop = if goodOff = off then stop else BadCrc}
         in
           if off = total then finish Clean
           else if total - off < 4 then finish ShortHeader
           else
             let
-              (* Compare the declared length against the bytes that remain while
-                 still in Word32: on MLton `Int` is 32-bit, so a crafted huge
-                 length would make `Word32.toInt` raise `Overflow`. `remaining`
-                 (bytes after the 4-byte header) is non-negative, so widening it
-                 to Word32 is safe. *)
+              (* Compare the declared length against the bytes that remain in
+                 LargeInt: on MLton `Int` is 32-bit, so a crafted huge length
+                 would make `Word32.toInt` raise `Overflow`, and on Poly/ML an
+                 input over 4 GiB has a `remaining` that would wrap in Word32. *)
               val lenW = getW32 (s, off)
               val payOff = off + 4
               val remaining = total - payOff
             in
-              if Word32.> (lenW, Word32.fromInt remaining) then finish ShortPayload
+              if Word32.toLargeInt lenW > LargeInt.fromInt remaining then finish ShortPayload
               else
                 let
                   val len = Word32.toInt lenW  (* <= remaining, so it fits Int *)
                 in
                   if remaining - len < 4 then finish ShortTrailer
                   else
-                    let val payload = String.substring (s, payOff, len)
+                    let
+                      val payload = String.substring (s, payOff, len)
+                      val stored = getW32 (s, payOff + len)
+                      val next = payOff + len + 4
+                      val acc' = payload :: acc
                     in
-                      if getW32 (s, payOff + len) <> recordCrc payload
-                      then finish BadCrc
-                      else loop (payOff + len + 4, payload :: acc)
+                      if stored = recordCrc payload
+                      then loop (next, acc', (next, acc'))
+                      else if len = 0 andalso stored = 0w0
+                      then loop (next, acc', good)
+                      else finish BadCrc
                     end
                 end
             end
         end
     in
-      loop (0, [])
+      loop (0, [], (0, []))
     end
 
   (* Strict decode: anything but a clean end raises `Corrupt`, so a truncated
