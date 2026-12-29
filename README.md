@@ -16,7 +16,7 @@ exact same bytes on every run, machine, and compiler.
 
 ## Status
 
-- 44 assertions, green on MLton and Poly/ML.
+- 58 assertions, green on MLton and Poly/ML.
 - Basis-library only; no `require` block, no vendored dependencies (Layout A,
   standalone).
 - Pure: no FFI, no IO, no clock, no randomness, no threads.
@@ -63,6 +63,11 @@ val tail = Wal.checkpoint log 2           (* keeps just ["DEL x"] *)
 (* strict decode rejects a damaged tail or a CRC mismatch *)
 val ok = (Wal.decode (String.substring (bytes, 0, String.size bytes - 1)); false)
          handle Wal.Corrupt _ => true     (* true: truncated trailer rejected *)
+
+(* after a crash: keep the intact records and learn where to truncate the file *)
+val { log = saved, validBytes, stop } =
+  Wal.recover (String.substring (bytes, 0, String.size bytes - 1))
+                                          (* ["SET x=1","SET y=2"], 30, ShortTrailer *)
 ```
 
 ## API (`signature WAL`)
@@ -70,6 +75,8 @@ val ok = (Wal.decode (String.substring (bytes, 0, String.size bytes - 1)); false
 ```sml
 type t
 exception Corrupt of string
+exception TooLarge                          (* append: payload over 2^32 - 1 bytes *)
+datatype stop = Clean | ShortHeader | ShortPayload | ShortTrailer | BadCrc
 
 val empty      : t
 val crc32      : string -> Word32.word     (* IEEE 802.3, reflected, init/xorout 0xFFFFFFFF *)
@@ -78,6 +85,8 @@ val entries    : t -> string list          (* all live entries, oldest first *)
 val checkpoint : t -> int -> t             (* drop the oldest n entries (clamped) *)
 val encode     : t -> string               (* deterministic length-prefixed + CRC32 framing *)
 val decode     : string -> t               (* inverse of encode; raises Corrupt on bad framing *)
+val recover    : string -> { log : t, validBytes : int, stop : stop }
+                                            (* longest intact prefix; never raises *)
 val replay     : string -> string list     (* decode then entries *)
 ```
 
@@ -97,6 +106,9 @@ with no surrounding header or trailer:
   bytes; may even look like framing — it round-trips regardless).
 - **crc32** — CRC-32 (IEEE 802.3 polynomial `0xEDB88320`, reflected,
   init/xorout `0xFFFFFFFF`) of the **payload bytes only**, 4-byte big-endian.
+  An empty payload instead stores the CRC of its four zero length bytes,
+  `0x2144DF1C`. (`crc32 "" = 0` would make eight NUL bytes a valid record, so a
+  zero-filled file tail would decode as committed empty entries.)
 
 The layout depends solely on the logical sequence of live entries, never on how
 that sequence was built (append history, checkpoints). So `encode (decode s) =
@@ -116,14 +128,21 @@ A cut-off final record therefore raises `Corrupt` (it is *not* ignored or
 returned as a partial log), so a half-written tail can never be mistaken for a
 committed entry.
 
+To restart after a crash, use `recover`: it returns the longest prefix of intact
+records, the offset where that prefix ends (truncate the file to `validBytes`
+before appending again), and why reading stopped. A damaged length field in the
+middle of the log cannot be told apart from a torn tail, so when `stop` is not
+`Clean` there may be readable records after `validBytes`; a file cut exactly at
+a record boundary is reported as `Clean`.
+
 ### Conventions
 
 - `append w s` adds `s` as the **newest** entry; `entries` is **oldest first**.
 - `checkpoint w n` clamps `n`: `n <= 0` is a no-op, `n >=` the length yields
   `empty`. A checkpointed log re-`encode`s identically to a fresh log of just
   the survivors.
-- `crc32` is exposed so callers can verify records by hand; it is the same
-  function used for the framing trailer.
+- `crc32` is exposed so callers can verify records by hand; it is the
+  function used for the framing trailer of every non-empty payload.
 
 ### Cross-compiler byte semantics
 
@@ -148,7 +167,7 @@ make example     # build + run examples/demo.sml
 make clean
 ```
 
-Both compilers run the same strict-TDD suite (44 assertions), pinned to exact
+Both compilers run the same strict-TDD suite (58 assertions), pinned to exact
 byte vectors rather than tolerances:
 
 - **CRC-32 known vectors** — the standard check values (`crc32 "" = 0`,
