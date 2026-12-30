@@ -21,10 +21,19 @@ struct
   type t = string list
 
   exception Corrupt of string
+  exception TooLarge
+
+  datatype stop = Clean | ShortHeader | ShortPayload | ShortTrailer | BadCrc
 
   val empty : t = []
 
-  fun append w payload = w @ [payload]
+  (* The largest payload the 4-byte length field can describe, 2^32 - 1. The
+     comparison is in LargeInt because the limit does not fit MLton's `int`. *)
+  val maxPayload : LargeInt.int = 4294967295
+
+  fun append w payload =
+    if LargeInt.fromInt (String.size payload) > maxPayload then raise TooLarge
+    else w @ [payload]
 
   fun entries (w : t) = w
 
@@ -92,58 +101,88 @@ struct
 
   (* ---- framing ---- *)
 
+  (* The checksum stored after a payload. An empty payload has nothing to
+     checksum and crc32 "" = 0, which would make eight NUL bytes a valid record
+     and a zero-filled file tail a run of committed empty entries. Its checksum
+     is therefore taken over the record's four (zero) length bytes. *)
+  val emptyCrc = crc32 "\000\000\000\000"
+  fun recordCrc payload = if payload = "" then emptyCrc else crc32 payload
+
   fun encodeRecord payload =
-    putW32 (Word32.fromInt (String.size payload)) ^ payload ^ putW32 (crc32 payload)
+    String.concat [putW32 (Word32.fromInt (String.size payload)), payload,
+                   putW32 (recordCrc payload)]
 
   fun encode (w : t) =
     String.concat (List.map encodeRecord w)
 
-  (* Strict decode: walk records front-to-back, raising `Corrupt` on any
-     framing shortfall or CRC mismatch (so a truncated tail is rejected, not
-     dropped). Entries are accumulated in order. *)
-  fun decode s =
+  (* Walk records front-to-back until the input ends or a record is damaged,
+     keeping the intact ones and the offset just past the last of them.
+
+     Logs written before `emptyCrc` existed store an empty entry as eight NUL
+     bytes. Such a record is indistinguishable from zero fill until a record
+     that is not all zeros follows it, so `good`, the last known-good state
+     (offset, reversed entries), does not advance over it; `acc` does. *)
+  fun recover s =
     let
       val total = String.size s
-      fun loop (off, acc) =
-        if off = total then List.rev acc
-        else if off + 4 > total then
-          raise Corrupt "truncated record header (need 4-byte length)"
-        else
-          let
-            (* Compare the declared length against the bytes that remain while
-               still in Word32: on MLton `Int` is 32-bit, so a crafted huge
-               length would make `Word32.toInt` raise `Overflow` instead of our
-               own `Corrupt`. `remaining` (bytes after the 4-byte header) is a
-               small non-negative int, so widening it to Word32 is safe. *)
-            val lenW = getW32 (s, off)
-            val remaining = Word32.fromInt (total - (off + 4))
-          in
-            if Word32.> (lenW, remaining) then
-              raise Corrupt "truncated payload (length exceeds remaining bytes)"
-            else
+      fun loop (off, acc, good as (goodOff, goodAcc)) =
+        let
+          (* with NUL records pending, the damage starts at the first of them *)
+          fun finish stop =
+            {log = List.rev goodAcc, validBytes = goodOff,
+             stop = if goodOff = off then stop else BadCrc}
+        in
+          if off = total then finish Clean
+          else if total - off < 4 then finish ShortHeader
+          else
             let
-              val len = Word32.toInt lenW  (* now known <= remaining, fits Int *)
+              (* Compare the declared length against the bytes that remain in
+                 LargeInt: on MLton `Int` is 32-bit, so a crafted huge length
+                 would make `Word32.toInt` raise `Overflow`, and on Poly/ML an
+                 input over 4 GiB has a `remaining` that would wrap in Word32. *)
+              val lenW = getW32 (s, off)
               val payOff = off + 4
-              val crcOff = payOff + len
-              val nextOff = crcOff + 4
+              val remaining = total - payOff
             in
-              if nextOff > total then
-                raise Corrupt "truncated record (missing 4-byte CRC trailer)"
+              if Word32.toLargeInt lenW > LargeInt.fromInt remaining then finish ShortPayload
               else
                 let
-                  val payload = String.substring (s, payOff, len)
-                  val stored = getW32 (s, crcOff)
-                  val actual = crc32 payload
+                  val len = Word32.toInt lenW  (* <= remaining, so it fits Int *)
                 in
-                  if stored <> actual then
-                    raise Corrupt "CRC mismatch (record corrupted)"
-                  else loop (nextOff, payload :: acc)
+                  if remaining - len < 4 then finish ShortTrailer
+                  else
+                    let
+                      val payload = String.substring (s, payOff, len)
+                      val stored = getW32 (s, payOff + len)
+                      val next = payOff + len + 4
+                      val acc' = payload :: acc
+                    in
+                      if stored = recordCrc payload
+                      then loop (next, acc', (next, acc'))
+                      else if len = 0 andalso stored = 0w0
+                      then loop (next, acc', good)
+                      else finish BadCrc
+                    end
                 end
             end
-          end
+        end
     in
-      loop (0, [])
+      loop (0, [], (0, []))
     end
+
+  (* Strict decode: anything but a clean end raises `Corrupt`, so a truncated
+     tail is rejected, not dropped. *)
+  fun decode s =
+    case recover s of
+        {log, stop = Clean, ...} => log
+      | {stop = ShortHeader, ...} =>
+          raise Corrupt "truncated record header (need 4-byte length)"
+      | {stop = ShortPayload, ...} =>
+          raise Corrupt "truncated payload (length exceeds remaining bytes)"
+      | {stop = ShortTrailer, ...} =>
+          raise Corrupt "truncated record (missing 4-byte CRC trailer)"
+      | {stop = BadCrc, ...} =>
+          raise Corrupt "CRC mismatch (record corrupted)"
 
   fun replay s = entries (decode s)
 end
